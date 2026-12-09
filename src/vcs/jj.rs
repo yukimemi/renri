@@ -33,9 +33,14 @@ impl JjBackend {
         cmd
     }
 
+    fn jj_error(&self, cmd: &str, stderr: &str) -> anyhow::Error {
+        format_jj_error(cmd, &self.root, stderr)
+    }
+
     /// Look up the on-disk root of a workspace.
     ///
-    /// `Err`        — couldn't even spawn `jj` (binary missing, fs error). Bubble up.
+    /// `Err`        — couldn't spawn `jj`, or the calling workspace itself is
+    ///                stale (behind the op-log). Bubble up.
     /// `Ok(None)`   — `jj` ran but couldn't locate the workspace root. The
     ///                workspace is genuinely stale (its directory has been
     ///                removed out from under jj).
@@ -47,6 +52,10 @@ impl JjBackend {
             .output()
             .context("failed to spawn `jj`")?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_stale_working_copy(&stderr) {
+                return Err(self.jj_error("jj workspace root", &stderr));
+            }
             return Ok(None);
         }
         let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -217,10 +226,8 @@ impl Backend for JjBackend {
             .output()
             .context("failed to spawn `jj`")?;
         if !output.status.success() {
-            bail!(
-                "jj workspace list: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(self.jj_error("jj workspace list", &stderr));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -384,13 +391,14 @@ impl Backend for JjBackend {
             bail!("cannot forget the default jj workspace");
         }
 
-        let status = self
+        let output = self
             .jj()
             .args(["workspace", "forget", &target.name])
-            .status()
+            .output()
             .context("failed to spawn `jj`")?;
-        if !status.success() {
-            bail!("jj workspace forget {} failed", target.name);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(self.jj_error(&format!("jj workspace forget {}", target.name), &stderr));
         }
 
         if path.exists() {
@@ -445,10 +453,8 @@ impl Backend for JjBackend {
             .output()
             .context("failed to spawn `jj`")?;
         if !output.status.success() {
-            bail!(
-                "jj bookmark list: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(self.jj_error("jj bookmark list", &stderr));
         }
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -505,10 +511,8 @@ impl Backend for JjBackend {
             .output()
             .context("failed to spawn `jj`")?;
         if !output.status.success() {
-            bail!(
-                "jj git fetch: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(self.jj_error("jj git fetch", &stderr));
         }
         // jj git fetch is mostly silent; show whichever of stderr/stdout had
         // content so the user gets feedback when bookmarks moved.
@@ -528,10 +532,8 @@ impl Backend for JjBackend {
             .output()
             .context("failed to spawn `jj`")?;
         if !output.status.success() {
-            bail!(
-                "jj git fetch --remote {remote}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(self.jj_error(&format!("jj git fetch --remote {remote}"), &stderr));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -571,9 +573,41 @@ fn referenced_remote<'a>(rev: &str, remotes: &[&'a str]) -> Option<&'a str> {
     })
 }
 
+/// Detect jj's op-log "stale working copy" error on stderr.
+///
+/// Distinct from a deleted target workspace (handled by `prune` via
+/// `is_stale || !path.exists()`): this happens when the *calling*
+/// workspace's snapshot is behind the operation log (e.g. after a
+/// `git fetch` following a remote merge).
+fn is_stale_working_copy(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("working copy is stale") || lower.contains("workspace update-stale")
+}
+
+/// Format a failing `jj` command's stderr into an `anyhow::Error`.
+///
+/// When `stderr` indicates a stale working copy, wrap it with a
+/// renri-flavored recovery hint pointing at the exact workspace root
+/// while keeping jj's original message (including the operation id).
+fn format_jj_error(cmd: &str, root: &Path, stderr: &str) -> anyhow::Error {
+    let trimmed = stderr.trim();
+    if is_stale_working_copy(trimmed) {
+        anyhow::anyhow!(
+            "{cmd}: the jj working copy is behind the operation log. \
+             Run `jj workspace update-stale` in {} and retry.\n\
+             (jj: {trimmed})",
+            crate::path_display::display_path(root),
+        )
+    } else {
+        anyhow::anyhow!("{cmd}: {trimmed}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::referenced_remote;
+    use std::path::Path;
+
+    use super::{format_jj_error, is_stale_working_copy, referenced_remote};
 
     #[test]
     fn referenced_remote_matches_remote_bookmark_forms() {
@@ -611,5 +645,58 @@ mod tests {
         assert_eq!(referenced_remote("main@abc", &remotes), None);
         // …but a genuine `<bookmark>@a` ref still resolves.
         assert_eq!(referenced_remote("main@a", &remotes), Some("a"));
+    }
+
+    #[test]
+    fn is_stale_working_copy_detects_canonical_jj_error() {
+        let canonical = "Error: The working copy is stale (not updated since operation aa93561903e7).\n\
+                         Hint: Run `jj workspace update-stale` to update it.\n";
+        assert!(is_stale_working_copy(canonical));
+        assert!(is_stale_working_copy("The working copy is stale"));
+        assert!(is_stale_working_copy(
+            "Hint: Run `jj workspace update-stale` to update it."
+        ));
+        assert!(is_stale_working_copy("ERROR: WORKING COPY IS STALE"));
+    }
+
+    #[test]
+    fn is_stale_working_copy_ignores_other_jj_errors() {
+        assert!(!is_stale_working_copy(""));
+        assert!(!is_stale_working_copy("Error: No such workspace: foo"));
+        assert!(!is_stale_working_copy(
+            "Error: Revision `foo` doesn't exist"
+        ));
+        assert!(!is_stale_working_copy("Error: Permission denied"));
+    }
+
+    #[test]
+    fn format_jj_error_emits_actionable_hint_with_root_for_stale_wc() {
+        let root = Path::new("/home/me/repo");
+        let stderr = "Error: The working copy is stale (not updated since operation aa93561903e7).\n\
+                      Hint: Run `jj workspace update-stale` to update it.\n";
+        let err = format_jj_error("jj workspace list", root, stderr);
+        let msg = err.to_string();
+
+        assert!(msg.contains("jj workspace list"), "got: {msg}");
+        assert!(msg.contains("jj workspace update-stale"), "got: {msg}");
+        assert!(
+            msg.contains(&crate::path_display::display_path(root)),
+            "got: {msg}"
+        );
+        assert!(msg.contains("aa93561903e7"), "got: {msg}");
+    }
+
+    #[test]
+    fn format_jj_error_passes_through_unrelated_errors_unchanged() {
+        let root = Path::new("/home/me/repo");
+        let err = format_jj_error(
+            "jj workspace list",
+            root,
+            "  Error: No such workspace: foo\n",
+        );
+        let msg = err.to_string();
+
+        assert_eq!(msg, "jj workspace list: Error: No such workspace: foo");
+        assert!(!msg.contains("workspace update-stale"));
     }
 }
