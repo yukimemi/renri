@@ -19,7 +19,7 @@ inquire = "0.9.5"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 anyhow = "1.0.105"
-thiserror = "2.0.23"
+thiserror = "2.0.24"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 dirs = "6"
